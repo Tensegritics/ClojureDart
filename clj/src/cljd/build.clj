@@ -283,12 +283,74 @@
       (.listFiles f)))
   (.delete f))
 
-(defn try-ensure-cljd-analyzer! [{:keys [pubspec analyzer-dep resource-name]}]
+(defn- dart-executable []
+  (let [root (io/file (System/getProperty "user.dir"))
+        windows? (.startsWith (System/getProperty "os.name") "Windows")
+        path (or (when windows? (System/getenv "Path")) (System/getenv "PATH"))
+        kind (or (some-> *deps* :cljd/opts :kind name) "dart")
+        executable (first (prepare-command root root windows? path kind [] {}))]
+    (if (= kind "flutter")
+      ;; Follow symlinks (including FVM) and use Dart from the same Flutter SDK.
+      (let [bin (.getParentFile (.getCanonicalFile (io/file executable)))
+            dart (io/file bin "cache" "dart-sdk" "bin" (if windows? "dart.exe" "dart"))]
+        (when-not (.isFile dart)
+          (throw (ex-info "Can't find Dart in the selected Flutter SDK."
+                   {:flutter executable :dart (str dart)})))
+        (.getAbsolutePath dart))
+      executable)))
+
+(defn- parse-dart-version [output]
+  (if-some [[_ version major minor patch]
+            (re-find #"Dart SDK version:\s+((\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?)" output)]
+    {:version version :numbers (mapv parse-long [major minor patch])}
+    (throw (ex-info "Can't determine the Dart SDK version." {:output output}))))
+
+(defn- dart-sdk []
+  (let [executable (dart-executable)
+        p (exec {:async true :in nil :out nil :err nil} executable "--version")]
+    (try
+      ;; --version produces only a short response, on stdout or stderr depending
+      ;; on the SDK. Use the existing Process API without changing exec.
+      (let [output (str
+                     (slurp (.getInputStream p) :encoding "UTF-8")
+                     "\n"
+                     (slurp (.getErrorStream p) :encoding "UTF-8"))]
+        (when-not (zero? (.waitFor p))
+          (throw (ex-info "Dart --version failed."
+                   {:dart executable
+                    :exit (.exitValue p)
+                    :output output})))
+        (assoc (parse-dart-version output) :executable executable))
+      (finally (.destroy p)))))
+
+(defn- analyzer-config [{[major minor] :numbers :keys [version]}]
+  (case major
+    2 {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=2.17.0 <4.0.0'\n"
+       :analyzer-dep "analyzer:5.13.0"
+       :resource-name "analyzer_legacy_dart2.dart"
+       :cache-key "analyzer-dart2"}
+    3 (if (>= minor 14)
+        {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.13.0 <4.0.0'\n"
+         :analyzer-dep "analyzer:14.7.0"
+         :resource-name "analyzer.dart"
+         :cache-key "analyzer-14.7.0"}
+        {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n"
+         :analyzer-dep "analyzer:'>=6.2.0 <7.0.0'"
+         :resource-name "analyzer_legacy_dart3.dart"
+         :cache-key "analyzer-dart3"})
+    (throw (ex-info "Unsupported Dart SDK version." {:version version}))))
+
+(defn try-ensure-cljd-analyzer!
+  [{:keys [pubspec analyzer-dep resource-name cache-key executable version]}]
   (let [cljd-sha (get-in *deps* [:libs 'tensegritics/clojuredart :git/sha])
         parent-dir (-> (System/getProperty "user.dir") (java.io.File. ".clojuredart") (java.io.File. "cache")
                      (java.io.File. (or cljd-sha "dev")))
         parent-dir (doto parent-dir (cond-> (not cljd-sha) del-tree) .mkdirs)
-        analyzer-dir (doto (java.io.File. parent-dir "cljd_helper") .mkdirs)
+        analyzer-dir (-> parent-dir
+                      (java.io.File. cache-key)
+                      (java.io.File. (str "dart-" version))
+                      (java.io.File. "cljd_helper")
+                      (doto .mkdirs))
         analyzer-dart (-> analyzer-dir (java.io.File. "bin") (doto .mkdirs) (java.io.File. "analyzer.dart"))
         pubspec-yaml (-> analyzer-dir (java.io.File. "pubspec.yaml"))]
     (when-not (.exists pubspec-yaml)
@@ -298,11 +360,7 @@
           java.io.ByteArrayInputStream.
           (.transferTo out))))
     (when-not (.exists analyzer-dart)
-      ; to move beyond analyzer 7.0.0 we need to move the min version to at least 6.5.2
-      ; (changes to our analyzer.dart are required and they would break compat with 6.2.0)
-      ; we are willing to support 6.2 for now as it means supporting dartlang < 3.3 (3.3 mandatory starting 6.3.0)
-      ; maybe we should consider having multiple copies of our own analyzer.dart
-      (if (exec {:dir analyzer-dir} (some-> *deps* :cljd/opts :kind name) "pub" "add" analyzer-dep)
+      (if (exec {:dir analyzer-dir} executable "pub" "add" analyzer-dep)
         ; `pub add` failure
         (del-tree analyzer-dir)
         ; `pub add` worked
@@ -311,14 +369,14 @@
     (when (.exists analyzer-dir)
       (.getPath analyzer-dir))))
 
-(defn ensure-cljd-analyzer! []
-  (some try-ensure-cljd-analyzer!
-    [{:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n"
-      :analyzer-dep "analyzer:'>=6.2.0 <7.0.0'"
-      :resource-name "analyzer.dart"}
-     {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=2.17.0 <4.0.0'\n"
-      :analyzer-dep "analyzer:5.13.0"
-      :resource-name "analyzer_legacy_dart2.dart"}]))
+(defn ensure-cljd-analyzer!
+  [sdk]
+  (let [config (merge sdk (analyzer-config sdk))]
+    (or (try-ensure-cljd-analyzer! config)
+      ;; In particular, never hide a modern helper installation failure by
+      ;; falling back to an analyzer that cannot understand this SDK.
+      (throw (ex-info "Failed to install the ClojureDart analyzer."
+               (select-keys config [:version :executable :analyzer-dep :resource-name]))))))
 
 (defmacro with-taps [fns & body]
   `(let [fns# [~@fns]]
@@ -556,7 +614,8 @@
   [& {:keys [watch namespaces flutter offline] :or {watch false}}]
   (let [*repl-states (atom {:cnt 0})
         user-dir (System/getProperty "user.dir")
-        analyzer-dir (ensure-cljd-analyzer!)]
+        sdk (dart-sdk)
+        analyzer-dir (ensure-cljd-analyzer! sdk)]
     (if offline
       (println "Offline mode: No pub dependencies will be updated")
       (exec {:in nil :out nil} (some-> *deps* :cljd/opts :kind name) "pub" "get"))
@@ -572,8 +631,7 @@
                 compiler/analyzer-info nil]
         (set! compiler/analyzer-info
           (compiler/mk-live-analyzer-info (exec {:async true :in nil :out nil :dir analyzer-dir}
-                                            (some-> *deps* :cljd/opts :kind name)
-                                            "pub" "run" "bin/analyzer.dart" user-dir)))
+                                            (:executable sdk) "bin/analyzer.dart" user-dir)))
         (newline)
         (println (title (str "Compiling cljd.core to Dart "
                           (case compiler/*dart-version*
