@@ -129,3 +129,9 @@
 
 #_(defn main []
   (For-When))
+
+; a lazy chunked seq (filter over a vector) longer than one chunk: the tail
+; after the last chunk is an empty lazy seq, which must not yield a nil
+(deftest-both Chunked-Past-One-Chunk
+  (is (= (for [x (filter even? (vec (range 40)))] x) (range 0 40 2)))
+  (is (= (for [x (map inc (vec (range 33)))] x) (range 1 34))))

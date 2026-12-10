@@ -4479,9 +4479,8 @@
       ()
       more))
   (-chunked-next [coll]
-    (if (nil? more)
-      nil
-      more))
+    (when-not (nil? more)
+      (-seq more)))
   IReduce
   (-reduce [coll f]
     (let [val (-chunk-reduce (-drop-first chunk) f (-nth chunk 0))]
