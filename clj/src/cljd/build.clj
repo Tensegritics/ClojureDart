@@ -299,13 +299,7 @@
         (.getAbsolutePath dart))
       executable)))
 
-(defn- parse-dart-version [output]
-  (if-some [[_ version major minor patch]
-            (re-find #"Dart SDK version:\s+((\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?)" output)]
-    {:version version :numbers (mapv parse-long [major minor patch])}
-    (throw (ex-info "Can't determine the Dart SDK version." {:output output}))))
-
-(defn- dart-sdk []
+(defn- dart-sdk-info []
   (let [executable (dart-executable)
         p (exec {:async true :in nil :out nil :err nil} executable "--version")]
     (try
@@ -320,24 +314,34 @@
                    {:dart executable
                     :exit (.exitValue p)
                     :output output})))
-        (assoc (parse-dart-version output) :executable executable))
+        {:version    (compiler/parse-dart-version output)
+         :executable executable})
       (finally (.destroy p)))))
 
-(defn- analyzer-config [{[major minor] :numbers :keys [version]}]
-  (case major
-    2 {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=2.17.0 <4.0.0'\n"
-       :analyzer-dep "analyzer:5.13.0"
-       :resource-name "analyzer_legacy_dart2.dart"
-       :cache-key "analyzer-dart2"}
-    3 (if (>= minor 14)
-        {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.13.0 <4.0.0'\n"
-         :analyzer-dep "analyzer:14.7.0"
-         :resource-name "analyzer.dart"
-         :cache-key "analyzer-14.7.0"}
-        {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n"
-         :analyzer-dep "analyzer:'>=6.2.0 <7.0.0'"
-         :resource-name "analyzer_legacy_dart3.dart"
-         :cache-key "analyzer-dart3"})
+(defn- from-version? [refv v]
+  (<= (compare refv v) 0))
+
+(defn- analyzer-config [{:keys [version]}]
+  {:pre [(= 4 (count version))]}
+  (condp from-version? version
+    [3 14 0 nil]
+    {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.14.0 <4.0.0'\n"
+     :analyzer-dep "analyzer:14.7.0"
+     :resource-name "analyzer.dart"
+     :cache-key "analyzer-14.7.0"}
+
+    [3 0 0 nil]
+    {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=3.0.0 <4.0.0'\n"
+     :analyzer-dep "analyzer:'>=6.2.0 <7.0.0'"
+     :resource-name "analyzer_legacy_dart3.dart"
+     :cache-key "analyzer-dart3"}
+
+    [2 0 0 nil]
+    {:pubspec "name: cljd_helper\n\nenvironment:\n  sdk: '>=2.17.0 <4.0.0'\n"
+     :analyzer-dep "analyzer:5.13.0"
+     :resource-name "analyzer_legacy_dart2.dart"
+     :cache-key "analyzer-dart2"}
+
     (throw (ex-info "Unsupported Dart SDK version." {:version version}))))
 
 (defn try-ensure-cljd-analyzer!
@@ -347,10 +351,10 @@
                      (java.io.File. (or cljd-sha "dev")))
         parent-dir (doto parent-dir (cond-> (not cljd-sha) del-tree) .mkdirs)
         analyzer-dir (-> parent-dir
-                      (java.io.File. cache-key)
-                      (java.io.File. (str "dart-" version))
-                      (java.io.File. "cljd_helper")
-                      (doto .mkdirs))
+                       (java.io.File. cache-key)
+                       (java.io.File. (str "dart-" (str/join "-" version)))
+                       (java.io.File. "cljd_helper")
+                       (doto .mkdirs))
         analyzer-dart (-> analyzer-dir (java.io.File. "bin") (doto .mkdirs) (java.io.File. "analyzer.dart"))
         pubspec-yaml (-> analyzer-dir (java.io.File. "pubspec.yaml"))]
     (when-not (.exists pubspec-yaml)
@@ -414,7 +418,7 @@
 
 (defn repl [*repl-states {:keys [dart-version analyzer-info *compiler-state trigger-reload
                                  repltag]}]
-  (binding [compiler/*dart-version* dart-version
+  (binding [compiler/*expected-dart-version* dart-version
             compiler/*hosted* true
             compiler/analyzer-info analyzer-info
             compiler/dynamic-warning compiler/on-dynamic-warn
@@ -614,8 +618,8 @@
   [& {:keys [watch namespaces flutter offline] :or {watch false}}]
   (let [*repl-states (atom {:cnt 0})
         user-dir (System/getProperty "user.dir")
-        sdk (dart-sdk)
-        analyzer-dir (ensure-cljd-analyzer! sdk)]
+        {:keys [version] :as sdk-info} (dart-sdk-info)
+        analyzer-dir (ensure-cljd-analyzer! sdk-info)]
     (if offline
       (println "Offline mode: No pub dependencies will be updated")
       (exec {:in nil :out nil} (some-> *deps* :cljd/opts :kind name) "pub" "get"))
@@ -627,16 +631,13 @@
            :dump-ns
            (println " - writing compiled" (:ns x) "to" (:lib x) (timestamp))))]
       (binding [compiler/*hosted* true
-                compiler/*dart-version* nil
+                compiler/*expected-dart-version* version
                 compiler/analyzer-info nil]
         (set! compiler/analyzer-info
           (compiler/mk-live-analyzer-info (exec {:async true :in nil :out nil :dir analyzer-dir}
-                                            (:executable sdk) "--enable-asserts" "bin/analyzer.dart" user-dir)))
+                                            (:executable sdk-info) "--enable-asserts" "bin/analyzer.dart" user-dir)))
         (newline)
-        (println (title (str "Compiling cljd.core to Dart "
-                          (case compiler/*dart-version*
-                            :dart2 "2"
-                            :dart3 "3"))))
+        (println (title (str "Compiling cljd.core to Dart " (str/join "." version))))
         (compile-core)
         (let [dirs (into #{} (map #(java.io.File. %))
                      (concat (:paths *deps*)
@@ -802,7 +803,7 @@
                     (let [^java.net.ServerSocket socket
                           (server/start-server {:port 0 :name "CLJD repl" :accept 'cljd.build/restartable-repl
                                                 :args [*repl-states
-                                                       {:dart-version compiler/*dart-version*
+                                                       {:dart-version compiler/*expected-dart-version*
                                                         :analyzer-info compiler/analyzer-info
                                                         :*compiler-state *compiler-state
                                                         :trigger-reload trigger-reload}]})
