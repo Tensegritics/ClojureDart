@@ -121,6 +121,7 @@ Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
   // Use the declaration name, not a pretty-printed type containing arguments
   // or nullability suffixes.
   final name = t.element?.name ?? t.getDisplayString();
+  assert(!name.contains('<'), 'Unexpected type name containing "<": $name');
   final canonLib = lib == null ? null : "\"${lib}\"";
   var exportingLib = canonLib;
   if (canonLib != null && t.element != null) {

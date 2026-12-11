@@ -631,7 +631,7 @@
                 compiler/analyzer-info nil]
         (set! compiler/analyzer-info
           (compiler/mk-live-analyzer-info (exec {:async true :in nil :out nil :dir analyzer-dir}
-                                            (:executable sdk) "bin/analyzer.dart" user-dir)))
+                                            (:executable sdk) "--enable-asserts" "bin/analyzer.dart" user-dir)))
         (newline)
         (println (title (str "Compiling cljd.core to Dart "
                           (case compiler/*dart-version*
