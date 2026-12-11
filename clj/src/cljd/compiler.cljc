@@ -198,13 +198,20 @@
   [lib element] returns a full map TBD."}
   analyzer-info)
 
-(def ^:dynamic *dart-version* :dart3)
+(def ^:dynamic *expected-dart-version* nil)
 
 (defn mk-dead-analyzer-info [dart-libs-info]
   (fn
     ([lib] (some-> (dart-libs-info lib) (select-keys [:private])))
     ([lib element]
      (-> lib dart-libs-info (get element)))))
+
+(defn parse-dart-version [output]
+  (if-some [[_ major minor patch tag]
+            (re-find #"(\d+)\.(\d+)\.(\d+)(?:[-+]([0-9A-Za-z.-]+))?" output)]
+    [(parse-long major) (parse-long minor) (parse-long patch) tag]
+    (throw (ex-info "Can't determine the Dart SDK version." {:output output}))))
+
 
 (defn mk-live-analyzer-info
   [^Process p]
@@ -229,11 +236,16 @@
                                     (map? v) [k (qname v)]
                                     (vector? v) [k (into [] (map qname) v)]
                                     :else [k v]))))))]
-    (set! *dart-version*
-      (cond
-        (.startsWith dart-version "3.") :dart3
-        (.startsWith dart-version "2.") :dart2
-        :else (throw (Exception. (str "Unsupported Dart version: " dart-version)))))
+
+    (when (and *expected-dart-version* (not= *expected-dart-version* (parse-dart-version dart-version)))
+      (throw (ex-info
+               (str "Dart SDK version mismatch: expected "
+                 (str/join "." (take 3 *expected-dart-version*))
+                 (when-let [tag (nth *expected-dart-version* 3)] (str "-" tag))
+                 ", but the analyzer reports " dart-version
+                 ". Make sure the build and analyzer use the same Dart SDK.")
+               {:expected-dart-version *expected-dart-version*
+                :analyzer-dart-version dart-version})))
     #_(fn [& args]
         (let [c @cache
               r (c args c)]
@@ -281,7 +293,7 @@
                    ;; We *don't* cache local-lib
                    (dissoc r :local-lib)
                    (do (swap! cache assoc-in [lib element] r)
-                         r)))))))))))
+                       r)))))))))))
 
 
 (def ^:dynamic *hosted* false)

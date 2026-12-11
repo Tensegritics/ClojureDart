@@ -1,3 +1,5 @@
+// Analyzer helper for SDKs >= 3.14, using package:analyzer 14.7.0.
+// Keep analyzer_legacy_dart3.dart and analyzer_legacy_dart2.dart for older SDKs.
 import 'dart:io';
 import 'dart:convert';
 import 'dart:async';
@@ -5,7 +7,7 @@ import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/file_system/physical_file_system.dart';
 import 'package:analyzer/file_system/overlay_file_system.dart';
-import 'package:analyzer/dart/element/visitor.dart';
+import 'package:analyzer/dart/element/visitor2.dart';
 import 'package:analyzer/dart/element/element.dart';
 import 'package:analyzer/dart/element/type.dart';
 import 'package:analyzer/dart/element/nullability_suffix.dart';
@@ -46,7 +48,7 @@ String M(Map<String, dynamic> m) {
 }
 
 Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
-  final lib = t.element?.library?.identifier;
+  final lib = t.element?.library?.uri.toString();
 
   if (t is RecordType) {
     return {
@@ -56,13 +58,14 @@ Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
       ":canon-qname": "dc.Record",
       ":canon-lib": "\"dart:core\"",
       ":lib": "\"dart:core\"",
-      ':nullable': t.isDartCoreNull || t.nullabilitySuffix == NullabilitySuffix.question,
-      ':positional-fields': t.positionalFields.map((e) => {':type': emitType(rootLib, e.type)}),
+      ':nullable': t.isDartCoreNull ||
+          t.nullabilitySuffix == NullabilitySuffix.question,
+      ':positional-fields': t.positionalFields
+          .map((e) => {':type': emitType(rootLib, e.type)}),
       ':named-fields': t.namedFields
           .map((e) => {':type': emitType(rootLib, e.type), ':name': e.name})
     };
   }
-
   if (t is FunctionType) {
     return {
       ':element-name': "\"Function\"",
@@ -71,12 +74,13 @@ Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
       ":canon-qname": "dc.Function",
       ":canon-lib": "\"dart:core\"",
       ":lib": "\"dart:core\"",
-      ':nullable':
-          t.isDartCoreNull || t.nullabilitySuffix == NullabilitySuffix.question,
+      ':nullable': t.isDartCoreNull ||
+          t.nullabilitySuffix == NullabilitySuffix.question,
       ':return-type': emitType(rootLib, t.returnType),
-      ':parameters': t.parameters.map((e) => emitParameter(rootLib, e)),
+      ':parameters':
+          t.formalParameters.map((e) => emitParameter(rootLib, e)),
       ':type-parameters':
-          t.typeFormals.map((e) => emitTypeParameter(rootLib, e))
+          t.typeParameters.map((e) => emitTypeParameter(rootLib, e))
     };
   }
   if (t is DynamicType) {
@@ -114,23 +118,18 @@ Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
         t.isDartCoreNull || t.nullabilitySuffix == NullabilitySuffix.question;
     return res;
   }
-  var name = t.getDisplayString(withNullability: false);
-  final i = name.indexOf("<");
-  if (i >= 0) name = name.substring(0, i);
-  //if (!isParam || lib != null) addLibIdentifierIfNotContains(libsToDo, lib as String);
-  var canonLib = lib == null ? null : "\"${lib}\"";
-  var exportingLib = null;
+  // Use the declaration name, not a pretty-printed type containing arguments
+  // or nullability suffixes.
+  final name = t.element?.name ?? t.getDisplayString();
+  assert(!name.contains('<'), 'Unexpected type name containing "<": $name');
+  final canonLib = lib == null ? null : "\"${lib}\"";
+  var exportingLib = canonLib;
   if (canonLib != null && t.element != null) {
-    var telementExported = rootLib.exportNamespace.get(t.element!.displayName);
-    // NOTE: we are not 100% sure that you can't get 2 elements instances for the same type
-    // but with different `id`s
-    if (telementExported != null && telementExported.id == t.element!.id) {
-      exportingLib = "\"${rootLib.identifier}\"";
-    } else {
-      exportingLib = canonLib;
+    final exported = rootLib.exportNamespace.get2(t.element!.displayName);
+    if (exported != null && exported.id == t.element!.id) {
+      exportingLib = "\"${rootLib.uri}\"";
     }
   }
-
   return {
     ':kind': ':class',
     ':element-name': "\"${name}\"",
@@ -140,7 +139,7 @@ Map<String, dynamic> emitType(LibraryElement rootLib, DartType t) {
     ':lib': exportingLib,
     ':canon-qname-placeholder': canonLib == null ? null : true,
     ':type-parameters': t is ParameterizedType
-        ? t.typeArguments.map(((e) => (emitType(rootLib, e))))
+        ? t.typeArguments.map((e) => emitType(rootLib, e))
         : null
   };
 }
@@ -160,7 +159,6 @@ Map<String, dynamic> emitTypeParameter(
 
 Map<String, dynamic> emitTypeArgument(
     LibraryElement rootLib, TypeParameterElement tp) {
-  var f = (t) => emitType(rootLib, t);
   return {
     ":kind": ":class",
     ":element-name": "\"${tp.displayName}\"",
@@ -170,25 +168,21 @@ Map<String, dynamic> emitTypeArgument(
   };
 }
 
-Map<String, dynamic> emitParameter(LibraryElement rootLib, ParameterElement p) {
-  final name = p.displayName;
+Map<String, dynamic> emitParameter(
+    LibraryElement rootLib, FormalParameterElement p) {
+  // name is the public call-site name, e.g. repaint for this._repaint.
+  final name = p.name ?? '';
   return {
     ":name": name.isEmpty ? null : name,
     ":kind": p.isNamed ? ':named' : ':positional',
     ':type': emitType(rootLib, p.type),
     ':optional': p.isOptional
-    //':required': p.isRequired
   };
 }
 
-class TopLevelVisitor extends ThrowingElementVisitor<Map<String, dynamic>> {
+class TopLevelVisitor extends ThrowingElementVisitor2<Map<String, dynamic>> {
   final LibraryElement rootLib;
   TopLevelVisitor(this.rootLib);
-
-  //void visitImportElement(ImportElement e) {
-//    print(e.displayName);
-  //  throw "coucou";
-//  }
 
   Map<String, dynamic> _visitInterfaceElement(InterfaceElement e,
       {String? interfaceTypeAliasDisplayName}) {
@@ -196,87 +190,99 @@ class TopLevelVisitor extends ThrowingElementVisitor<Map<String, dynamic>> {
     Map<String, dynamic> classData = {
       ':kind': ':class',
       ':canon-qname-placeholder': true,
-      ':canon-lib': '"${e.library.identifier}"',
-      ':lib': '"${rootLib.identifier}"',
+      ':canon-lib': '"${e.library.uri}"',
+      ':lib': '"${rootLib.uri}"',
       ':private': e.isPrivate,
-      ':internal': e.hasInternal,
+      ':internal': e.metadata.hasInternal,
       ':type-parameters':
           e.typeParameters.map((e) => emitTypeParameter(rootLib, e)),
       ':super': fnil(f, e.supertype, null),
-      ':mixins': e.mixins.map(((e) => (emitType(rootLib, e)))),
-      ':interfaces': e.interfaces.map(((e) => (emitType(rootLib, e)))),
+      ':mixins': e.mixins.map((e) => emitType(rootLib, e)),
+      ':interfaces': e.interfaces.map((e) => emitType(rootLib, e))
     };
-    if (e is MixinElement)
+    if (e is MixinElement) {
       classData[':on'] =
-          e.superclassConstraints.map(((e) => (emitType(rootLib, e))));
+          e.superclassConstraints.map((e) => emitType(rootLib, e));
+    }
     for (final m in e.methods.where(isPublic)) {
       final name = m.displayName;
       classData[
-          "\"${name == '-' && m.parameters.isEmpty ? 'unary-' : name}\""] = {
+          "\"${name == '-' && m.formalParameters.isEmpty ? 'unary-' : name}\""] = {
         ':kind': ':method',
         ':operator': m.isOperator,
         ':static': m.isStatic,
         ':return-type': emitType(rootLib, m.returnType),
-        ':parameters': m.parameters.map((e) => emitParameter(rootLib, e)),
+        ':parameters': m.formalParameters.map((e) => emitParameter(rootLib, e)),
         ':type-parameters':
             m.typeParameters.map((e) => emitTypeParameter(rootLib, e))
       };
     }
     for (final c in e.constructors.where(isPublic)) {
-      classData[
-          "\"${interfaceTypeAliasDisplayName != null ? c.displayName.replaceFirst(RegExp(e.displayName), interfaceTypeAliasDisplayName) : c.displayName}\""] = {
+      final className = interfaceTypeAliasDisplayName ?? e.displayName;
+      // The new model calls unnamed constructors Class.new; the compiler's
+      // existing protocol uses Class for these and Class.name for named ones.
+      final name = c.name == 'new' ? className : '$className.${c.name}';
+      classData["\"${name}\""] = {
         ':kind': ':constructor',
-        ':named': !c.isDefaultConstructor,
+        ':named': c.name != 'new',
         ':const': c.isConst,
         ':return-type': emitType(rootLib, c.returnType),
-        ':parameters': c.parameters.map((e) => emitParameter(rootLib, e)),
+        ':parameters': c.formalParameters.map((e) => emitParameter(rootLib, e)),
         ':type-parameters':
             c.typeParameters.map((e) => emitTypeParameter(rootLib, e))
       };
     }
-    for (final f in e.fields.where(isPublic)) {
-      classData["\"${f.displayName}\""] = {
-        ':kind': ':field',
-        ':static': f.isStatic,
-        ':const': f.isConst,
-        ':getter': f.getter != null,
-        ':setter': f.setter != null,
-        ':type': emitType(rootLib, f.type),
-        ':setter-type': f.setter != null ? emitType(rootLib, f.setter!.parameters.first.type) : null
-      };
+    for (final field in e.fields.where(isPublic)) {
+      classData["\"${field.displayName}\""] = _emitProperty(field);
     }
     return classData;
   }
 
+  Map<String, dynamic> _emitProperty(PropertyInducingElement e) {
+    return {
+      ':kind': ':field',
+      ':static': e.isStatic,
+      ':const': e.isConst,
+      ':getter': e.getter != null,
+      ':setter': e.setter != null,
+      ':type': emitType(rootLib, e.type),
+      ':setter-type': e.setter != null
+          ? emitType(rootLib, e.setter!.formalParameters.first.type)
+          : null
+    };
+  }
+
+  @override
   Map<String, dynamic> visitExtensionTypeElement(ExtensionTypeElement e) {
-    return this._visitInterfaceElement(e);
+    return _visitInterfaceElement(e);
   }
 
+  @override
   Map<String, dynamic> visitClassElement(ClassElement e) {
-    return this._visitInterfaceElement(e);
+    return _visitInterfaceElement(e);
   }
 
+  @override
   Map<String, dynamic> visitExtensionElement(ExtensionElement e) {
     Map<String, dynamic> classData = {
       ':kind': ':class',
       ':canon-qname-placeholder': true,
-      ':canon-lib': '"${e.library.identifier}"',
-      ':lib': '"${rootLib.identifier}"',
+      ':canon-lib': '"${e.library.uri}"',
+      ':lib': '"${rootLib.uri}"',
       ':private': e.isPrivate,
-      ':internal': e.hasInternal,
+      ':internal': e.metadata.hasInternal,
       ':type-parameters':
           e.typeParameters.map((e) => emitTypeParameter(rootLib, e))
     };
-
     for (final m in e.methods.where(isPublic)) {
       final name = m.displayName;
       classData[
-          "\"${name == '-' && m.parameters.isEmpty ? 'unary-' : name}\""] = {
+          "\"${name == '-' && m.formalParameters.isEmpty ? 'unary-' : name}\""] = {
         ':kind': ':method',
         ':operator': m.isOperator,
         ':static': m.isStatic,
         ':return-type': emitType(rootLib, m.returnType),
-        ':parameters': m.parameters.map((e) => emitParameter(rootLib, e)),
+        ':parameters': m.formalParameters.map((e) => emitParameter(rootLib, e)),
         ':type-parameters':
             m.typeParameters.map((e) => emitTypeParameter(rootLib, e))
       };
@@ -294,132 +300,108 @@ class TopLevelVisitor extends ThrowingElementVisitor<Map<String, dynamic>> {
       ':type-parameters':
           e.typeParameters.map((e) => emitTypeParameter(rootLib, e))
     };
-    for (final f in e.fields.where(isPublic)) {
-      classData["\"${f.displayName}\""] = {
-        ':kind': ':field',
-        ':static': f.isStatic,
-        ':const': f.isConst,
-        ':getter': f.getter != null,
-        ':setter': f.setter != null,
-        ':type': emitType(rootLib, f.type)
-      };
+    for (final field in e.fields.where(isPublic)) {
+      classData["\"${field.displayName}\""] = _emitProperty(field);
     }
     return classData;
   }
 
-  Map<String, dynamic> visitPropertyAccessorElement(PropertyAccessorElement e) {
+  Map<String, dynamic> _visitProperty(PropertyInducingElement e) {
     return {
-      ':kind': ':field',
+      ..._emitProperty(e),
       ':canon-qname-placeholder': true,
-      ':canon-lib': '"${e.library.identifier}"',
-      ':lib': '"${rootLib.identifier}"',
-      ':const': e.variable?.isConst,
-      ':getter': e.variable?.getter != null,
-      ':setter': e.variable?.setter != null,
-      ':type': emitType(rootLib, e.variable!.type)
+      ':canon-lib': '"${e.library.uri}"',
+      ':lib': '"${rootLib.uri}"'
     };
   }
 
+  @override
+  Map<String, dynamic> visitGetterElement(GetterElement e) {
+    return _visitProperty(e.variable);
+  }
+
+  @override
+  Map<String, dynamic> visitSetterElement(SetterElement e) {
+    return _visitProperty(e.variable);
+  }
+
+  @override
   Map<String, dynamic> visitTopLevelVariableElement(TopLevelVariableElement e) {
-    return {
-      ':kind': ':field',
-      ':canon-qname-placeholder': true,
-      ':canon-lib': '"${e.library.identifier}"',
-      ':lib': '"${rootLib.identifier}"',
-      ':const': e.isConst,
-      ':getter': e.getter != null,
-      ':setter': e.setter != null,
-      ':type': emitType(rootLib, e.type)
-    };
+    return _visitProperty(e);
   }
 
+  @override
   Map<String, dynamic> visitMixinElement(MixinElement e) {
-    return this._visitInterfaceElement(e);
+    return _visitInterfaceElement(e);
   }
 
+  @override
   Map<String, dynamic> visitEnumElement(EnumElement e) {
-    return this._visitInterfaceElement(e);
+    return _visitInterfaceElement(e);
   }
 
+  @override
   Map<String, dynamic> visitTypeAliasElement(TypeAliasElement e) {
     if (e.aliasedType is InterfaceType) {
-      return this._visitInterfaceElement(
+      return _visitInterfaceElement(
           e.aliasedType.element as InterfaceElement,
           interfaceTypeAliasDisplayName: e.displayName);
     }
     throw "TypeAliasElement type not handled, please contact cljd team @dupuchba or @cgrand";
-    return {};
   }
 
-  Map<String, dynamic> visitFunctionElement(FunctionElement e) {
+  @override
+  Map<String, dynamic> visitTopLevelFunctionElement(TopLevelFunctionElement e) {
     return {
       ':kind': ':function',
       ':canon-qname-placeholder': true,
-      ':canon-lib': '"${e.library.identifier}"',
-      ':lib': '"${rootLib.identifier}"',
-      ':parameters': e.parameters.map((e) => emitParameter(rootLib, e)),
+      ':canon-lib': '"${e.library.uri}"',
+      ':lib': '"${rootLib.uri}"',
+      ':parameters': e.formalParameters.map((e) => emitParameter(rootLib, e)),
       ':return-type': emitType(rootLib, e.returnType),
       ':type-parameters':
           e.typeParameters.map((e) => emitTypeParameter(rootLib, e))
     };
   }
-
-  // void visitExtensionElement(ExtensionElement e) {
-  //   print("; extension ${e.displayName}");
-  // }
 }
 
 late String projectDirectoryPath;
 
-void main(args) async {
-  late Directory dir;
-  if (args.isEmpty)
-    dir = Directory.current;
-  else
-    dir = Directory(args.first);
-  projectDirectoryPath = dir.uri.toFilePath(windows: Platform.isWindows);
-
+void main(List<String> args) async {
+  final dir = args.isEmpty ? Directory.current : Directory(args.first);
+  projectDirectoryPath =
+      normalize(dir.absolute.uri.toFilePath(windows: Platform.isWindows));
   print("{:dart \"" +
       Platform.version.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"") +
       "\"}");
 
   final resourceProvider =
       OverlayResourceProvider(PhysicalResourceProvider.INSTANCE);
-  var pathContext = resourceProvider.pathContext;
-  final String sep = pathContext.separator;
   final coll = AnalysisContextCollection(
-      includedPaths: [
-        //pathContext.normalize(pathContext.current)
-        pathContext.normalize(projectDirectoryPath)
-      ],
-      excludedPaths: [
-        pathContext.normalize("${projectDirectoryPath}${sep}cljd-out")
-      ],
+      includedPaths: [projectDirectoryPath],
       resourceProvider: resourceProvider,
       sdkPath: dirname(dirname(Platform.resolvedExecutable)));
-  await doesLibraryExist(resourceProvider, coll, "dart:core");
-  await doesLibraryExist(resourceProvider, coll, "dart:async");
-  await for (final line
-      in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
-    final tokens = line.split(" ");
-    switch (tokens[0]) {
-      case "lib":
-        var res = await doesLibraryExist(resourceProvider, coll, tokens[1]);
-        if (res) {
-          print(true);
-        } else {
-          print("nil");
-        }
-        break;
-      case "elt":
-        var elem =
-            await retrieveElement(resourceProvider, coll, tokens[1], tokens[2]);
-        if (elem != null)
-          print(M(elem));
-        else
-          print("nil");
-        break;
+  try {
+    await doesLibraryExist(resourceProvider, coll, "dart:core");
+    await doesLibraryExist(resourceProvider, coll, "dart:async");
+    await for (final line
+        in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
+      final tokens = line.split(" ");
+      switch (tokens[0]) {
+        case "lib":
+          final exists =
+              await doesLibraryExist(resourceProvider, coll, tokens[1]);
+          print(exists ? true : "nil");
+          break;
+        case "elt":
+          final elem = await retrieveElement(
+              resourceProvider, coll, tokens[1], tokens[2]);
+          print(elem == null ? "nil" : M(elem));
+          break;
+      }
     }
+  } finally {
+    await coll.dispose();
   }
 }
 
@@ -429,42 +411,38 @@ Future<Map<String, dynamic>?> retrieveElement(
     String lib,
     String element,
     [bool reload = true]) async {
-  var pathContext = resourceProvider.pathContext;
-  final String sep = pathContext.separator;
-  final String filePath = pathContext
-      .normalize("${projectDirectoryPath}${sep}lib${sep}cljdfuzzysearch.dart");
+  final pathContext = resourceProvider.pathContext;
+  final filePath = join(projectDirectoryPath, 'lib', 'cljdfuzzysearch.dart');
   resourceProvider.setOverlay(filePath,
       content: "import '${lib}' as libalias;\n",
       modificationStamp: DateTime.now().millisecondsSinceEpoch);
-  var context = coll.contextFor(filePath);
+  final context = coll.contextFor(filePath);
   context.changeFile(filePath);
   await context.applyPendingFileChanges();
-  var session = context.currentSession;
-  var result =
-      await session.getLibraryByUri(pathContext.toUri(filePath).toString());
+  final result = await context.currentSession
+      .getLibraryByUri(pathContext.toUri(filePath).toString());
   if (result is LibraryElementResult) {
-    var rootLib = result.element.importedLibraries.first;
-    // when rootLib is a local file under .../lib/myfile.dart , reload it everytime
-    if (reload &
-        isWithin(pathContext.normalize(pathContext.current),
-            pathContext.normalize(rootLib.librarySource.toString()))) {
-      rootLib.session.analysisContext
-          .changeFile(pathContext.normalize(rootLib.librarySource.toString()));
+    final rootLib = result.element.firstFragment.libraryImports
+        .firstWhere((import) => import.prefix?.name == 'libalias')
+        .importedLibrary;
+    if (rootLib == null) return null;
+    final libraryPath = pathContext.normalize(rootLib.firstFragment.source.fullName);
+    if (reload && isWithin(projectDirectoryPath, libraryPath)) {
+      rootLib.session.analysisContext.changeFile(libraryPath);
       await rootLib.session.analysisContext.applyPendingFileChanges();
-      var res =
+      final res =
           await retrieveElement(resourceProvider, coll, lib, element, false);
       if (res != null) res[":local-lib"] = true;
       return res;
     }
-    var e = rootLib.exportNamespace.get(element);
-    // not found? Try again in case it's a private class (from which a public may inherit members)
-    if (e == null) e = rootLib.getClass(element);
-    // not found? Try again in case it's a private Mixin/Enum and so on (from which a public may inherit members, yes it's legit)
-    if (e == null && rootLib.topLevelElements.any((e) => e.displayName == element)) {
-      e = rootLib.topLevelElements.firstWhere((e) => e.displayName == element);
+    var e = rootLib.exportNamespace.get2(element);
+    // Private supertypes may expose inherited public members.
+    e ??= rootLib.getClass(element);
+    if (e == null && rootLib.children.any((e) => e.displayName == element)) {
+      e = rootLib.children.firstWhere((e) => e.displayName == element);
     }
     if (e != null) {
-      var res = e.accept(TopLevelVisitor(rootLib));
+      final res = e.accept(TopLevelVisitor(rootLib));
       if (res != null) {
         res[":element-name"] = "\"${element}\"";
         res[":toplevel"] = true;
@@ -478,23 +456,15 @@ Future<Map<String, dynamic>?> retrieveElement(
 
 Future<bool> doesLibraryExist(OverlayResourceProvider resourceProvider,
     AnalysisContextCollection coll, String lib) async {
-  var pathContext = resourceProvider.pathContext;
-  final String sep = pathContext.separator;
-  final String filePath = pathContext
-      .normalize("${projectDirectoryPath}${sep}lib${sep}cljdfuzzysearch.dart");
+  final filePath = join(projectDirectoryPath, 'lib', 'cljdfuzzysearch.dart');
   resourceProvider.setOverlay(filePath,
       content: "import '${lib}' as fuzzyalias;\n",
       modificationStamp: DateTime.now().millisecondsSinceEpoch);
-  var context = coll.contextFor(filePath);
+  final context = coll.contextFor(filePath);
   context.changeFile(filePath);
   await context.applyPendingFileChanges();
-  var session = context.currentSession;
-  var errors = await session.getErrors(filePath);
-  var analysisErrors = (errors as ErrorsResult).errors;
-  if (analysisErrors.isNotEmpty &&
-      (analysisErrors.first.errorCode.uniqueName ==
-          "CompileTimeErrorCode.URI_DOES_NOT_EXIST")) {
-    return false;
-  }
-  return true;
+  final result = await context.currentSession.getErrors(filePath);
+  final diagnostics = (result as ErrorsResult).diagnostics;
+  return !diagnostics.any((diagnostic) =>
+      diagnostic.diagnosticCode.lowerCaseName == 'uri_does_not_exist');
 }
