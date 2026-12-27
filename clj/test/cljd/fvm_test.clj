@@ -5,8 +5,10 @@
             [clojure.test :refer [deftest is testing run-tests]]))
 
 (defn- temp-dir []
-  (.toFile (java.nio.file.Files/createTempDirectory "cljd-fvm-test-"
-             (make-array java.nio.file.attribute.FileAttribute 0))))
+  ;; Canonical because macOS temp dirs are under /var, a symlink to /private/var.
+  (.getCanonicalFile
+    (.toFile (java.nio.file.Files/createTempDirectory "cljd-fvm-test-"
+               (make-array java.nio.file.attribute.FileAttribute 0)))))
 
 (defmacro with-project [[root] & body]
   `(let [~root (temp-dir)]
@@ -20,7 +22,7 @@
     file))
 
 (defn- command [root cwd windows? path bin & args]
-  (#'build/exec-command root cwd windows? path bin args {}))
+  (#'build/prepare-command root cwd windows? path bin args {}))
 
 (defn- config! [root version]
   (spit (io/file root ".fvmrc") (str "{\"flutter\":\"" version "\"}")))
